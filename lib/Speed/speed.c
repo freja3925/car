@@ -1,7 +1,6 @@
 #include "speed.h"
+#include <math.h>
 #include <stddef.h>
-
-#define PI 3.14f
 
 int calculate_speed(
     int slots,
@@ -23,8 +22,7 @@ int calculate_speed(
     float encoder_rpm = 60.0f / (slots * time_between_slots);
 
     *rpm = encoder_rpm / gear_ratio;
-
-    *speed = (2.0f * PI * wheel_radius * *rpm) / 60.0f;
+    *speed = (2.0f * (float)M_PI * wheel_radius * *rpm) / 60.0f;
 
     return 0;
 }

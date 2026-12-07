@@ -1,182 +1,136 @@
-/*
-#include <stdio.h>
 #include <avr/io.h>
+#include <avr/interrupt.h>
+#include <stdint.h>
 #include "encoder.h"
 
-float time_between_slots(){
-    static float last_time = -1; 
+#define ENCODER_DDR    DDRB
+#define ENCODER_PORT   PORTB
+#define ENCODER_PINREG PINB
+#define ENCODER_BIT    0
 
-    DDRB = 0b00000000;
-    PORTB = 0b00000001;
-    TCCR1A = 0b00000000;
-    TCCR1B = 0b10000101;
+#define ENCODER_COUNT_LEVEL     1U
+#define ENCODER_DEBOUNCE_MS     5U
+#define ENCODER_SETTLED_PULSES  4U
+#define ENCODER_TIMEOUT_MS      2000UL
 
-    if (TIFR1 & (1 << ICF1)) {
-        uint16_t elapsed_ticks = ICR1;
-        TCNT1 = 0;
-        TIFR1 = (1 << ICF1);
-        last_time = elapsed_ticks * 0.064;
-    }
-    return last_time;
+static volatile uint32_t now_ms = 0;
+static volatile uint32_t last_pulse_ms = 0;
+static volatile uint32_t latest_period_ms = 0;
+static volatile uint32_t pulse_count = 0;
+static volatile uint8_t  valid_periods = 0;
+static volatile uint8_t  encoder_running = 0;
+
+static uint8_t stable_level = 0;
+static uint8_t differing_samples = 0;
+
+static inline uint8_t read_pin(void)
+{
+    return (ENCODER_PINREG & _BV(ENCODER_BIT)) ? 1U : 0U;
 }
-*/
 
+static void reset_measurement(void)
+{
+    last_pulse_ms = 0;
+    latest_period_ms = 0;
+    pulse_count = 0;
+    valid_periods = 0;
+    encoder_running = 0;
+    differing_samples = 0;
+    stable_level = read_pin();
+}
 
-    #ifndef F_CPU
-    #define F_CPU 16000000UL
-    #endif
+void encoder_tick_1ms(void)
+{
+    now_ms++;
 
-    #include <avr/io.h>
-    #include <avr/interrupt.h>
-    #include <stdint.h>
-    #include "encoder.h"
+    if (!encoder_running) return;
 
-    #ifndef ENCODER_TIMEOUT_MS
-    #define ENCODER_TIMEOUT_MS 2000UL
-    #endif
+    uint8_t level = read_pin();
 
-    #define TIMER1_PRESCALER       1024UL
-    #define TIMER1_TICK_US         ((TIMER1_PRESCALER * 1000000UL) / F_CPU)
-    #define ENCODER_TIMEOUT_TICKS  ((ENCODER_TIMEOUT_MS * 1000UL) / TIMER1_TICK_US)
-    #define TIMER1_CLOCK_BITS      (_BV(CS12) | _BV(CS10))
+    if (level == stable_level) {
+        differing_samples = 0;
+        return;
+    }
+    if (++differing_samples < ENCODER_DEBOUNCE_MS) return;
 
-    #define ENCODER_MIN_PERIOD_MS 2UL
+    differing_samples = 0;
+    stable_level = level;
+    if (level != ENCODER_COUNT_LEVEL) return;
 
-    #define ENCODER_MIN_PERIOD_TICKS \
-        ((ENCODER_MIN_PERIOD_MS * 1000UL) / TIMER1_TICK_US)
+    uint32_t t = now_ms;
+    uint8_t had_previous_pulse = (pulse_count > 0);
 
-    static volatile uint32_t timer1_overflows = 0;
-    static volatile uint32_t previous_capture = 0;
-    static volatile uint32_t last_pulse_timestamp = 0;
-    static volatile uint32_t latest_period_ticks = 0;
-    static volatile uint8_t have_previous_capture = 0;
-    static volatile uint8_t have_valid_period = 0;
-    static volatile uint8_t encoder_running = 0;
-
-    ISR(TIMER1_OVF_vect)
-    {
-        timer1_overflows++;
+    if (valid_periods >= ENCODER_SETTLED_PULSES &&
+        (t - last_pulse_ms) * 5UL < latest_period_ms * 3UL) {
+        return;
     }
 
-    ISR(TIMER1_CAPT_vect)
-    {
-        uint16_t captured = ICR1;
-        uint32_t high = timer1_overflows;
+    pulse_count++;
+    if (had_previous_pulse) {
+        latest_period_ms = t - last_pulse_ms;
+        if (valid_periods < 255U) valid_periods++;
+    }
+    last_pulse_ms = t;
+}
 
-        if ((TIFR1 & _BV(TOV1)) && captured < 0x8000U) {
-            high++;
-        }
+void encoder_init(void)
+{
+    uint8_t old_sreg = SREG;
+    cli();
 
-        uint32_t timestamp = (high << 16) | captured;
+    ENCODER_DDR  &= (uint8_t)~_BV(ENCODER_BIT);
+    ENCODER_PORT |= _BV(ENCODER_BIT);
+    reset_measurement();
 
-        if (have_previous_capture) {
+    SREG = old_sreg;
+}
 
-            uint32_t period = timestamp - previous_capture;
+void encoder_start(void)
+{
+    uint8_t old_sreg = SREG;
+    cli();
 
-            if (period >= ENCODER_MIN_PERIOD_TICKS) {
+    reset_measurement();
+    encoder_running = 1;
 
-                latest_period_ticks = period;
-                have_valid_period = 1;
+    SREG = old_sreg;
+}
 
-                previous_capture = timestamp;
-                last_pulse_timestamp = timestamp;
-            }
+void encoder_stop(void)
+{
+    uint8_t old_sreg = SREG;
+    cli();
+    encoder_running = 0;
+    SREG = old_sreg;
+}
 
-        } else {
+uint32_t encoder_get_count(void)
+{
+    uint8_t old_sreg = SREG;
+    cli();
+    uint32_t count = pulse_count;
+    SREG = old_sreg;
+    return count;
+}
 
-            previous_capture = timestamp;
-            last_pulse_timestamp = timestamp;
-            have_previous_capture = 1;
-        }
+uint8_t encoder_get_period_ms(float *period_ms)
+{
+    if (period_ms == 0) return 0;
+
+    uint8_t old_sreg = SREG;
+    cli();
+    uint8_t  running = encoder_running;
+    uint8_t  valid   = (valid_periods > 0);
+    uint32_t period  = latest_period_ms;
+    uint32_t last    = last_pulse_ms;
+    uint32_t now     = now_ms;
+    SREG = old_sreg;
+
+    if (!running || !valid || (uint32_t)(now - last) > ENCODER_TIMEOUT_MS) {
+        *period_ms = 0.0f;
+        return 0;
     }
 
-    void encoder_init(void)
-    {
-        uint8_t old_sreg = SREG;
-        cli();
-        DDRB &= (uint8_t)~_BV(DDB0);
-        PORTB |= _BV(PORTB0);
-
-        TCCR1A = 0;
-        TCCR1B = 0;                 
-        TCNT1 = 0;
-        TIMSK1 = 0;
-        TIFR1 = _BV(ICF1) | _BV(TOV1);
-
-        timer1_overflows = 0;
-        previous_capture = 0;
-        last_pulse_timestamp = 0;
-        latest_period_ticks = 0;
-        have_previous_capture = 0;
-        have_valid_period = 0;
-        encoder_running = 0;
-
-        SREG = old_sreg;
-    }
-
-    void encoder_start(void)
-    {
-        uint8_t old_sreg = SREG;
-        cli();
-
-        TCCR1B = 0;
-        TCNT1 = 0;
-        timer1_overflows = 0;
-        previous_capture = 0;
-        last_pulse_timestamp = 0;
-        latest_period_ticks = 0;
-        have_previous_capture = 0;
-        have_valid_period = 0;
-        TIFR1 = _BV(ICF1) | _BV(TOV1);
-
-        TIMSK1 = _BV(ICIE1) | _BV(TOIE1);
-        encoder_running = 1;
-        TCCR1B = _BV(ICNC1) | _BV(ICES1) | TIMER1_CLOCK_BITS;
-
-        SREG = old_sreg;
-    }
-
-    void encoder_stop(void)
-    {
-        uint8_t old_sreg = SREG;
-        cli();
-
-        TCCR1B = 0;
-        TIMSK1 = 0;
-        encoder_running = 0;
-
-        SREG = old_sreg;
-    }
-
-    uint8_t encoder_get_period_ms(float *period_ms)
-    {
-        if (period_ms == 0) {
-            return 0;
-        }
-
-        uint8_t old_sreg = SREG;
-        cli();
-
-        uint8_t running = encoder_running;
-        uint8_t valid = have_valid_period;
-        uint32_t period = latest_period_ticks;
-        uint32_t last_pulse = last_pulse_timestamp;
-
-        uint32_t high = timer1_overflows;
-        uint16_t low = TCNT1;
-        if (TIFR1 & _BV(TOV1)) {
-            high++;
-            low = TCNT1;
-        }
-        uint32_t now = (high << 16) | low;
-
-        SREG = old_sreg;
-
-        if (!running || !valid || (uint32_t)(now - last_pulse) > ENCODER_TIMEOUT_TICKS) {
-            *period_ms = 0.0f;
-            return 0;
-        }
-
-        *period_ms = (float)period * ((float)TIMER1_TICK_US / 1000.0f);
-        return 1;
-    }
+    *period_ms = (float)period;
+    return 1;
+}
